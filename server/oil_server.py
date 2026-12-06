@@ -1,12 +1,16 @@
 """OIL STOCK AI plant server.
 
-Polls the ADAM-6017 over Modbus TCP, stores readings in SQLite and serves index.html
-plus the JSON API the dashboard calls. Python 3.8+, standard library only.
+Polls the ADAM-6017 over Modbus TCP, stores readings in PostgreSQL (or SQLite) and
+serves index.html plus the JSON API the dashboard calls. Python 3.8+. PostgreSQL needs
+the psycopg package; everything else is the standard library.
 """
 import argparse
+import collections
+import contextlib
 import getpass
 import hashlib
 import hmac
+import itertools
 import json
 import math
 import os
@@ -34,6 +38,7 @@ STALE_S = 15
 EVENT_CONFIRM_POLLS = 6
 SESSION_TTL_S = 12 * 3600
 MAX_BODY = 64 * 1024
+OUTBOX_MAX = 20000  # about 2 weeks of minute rows held in memory during a database outage
 PBKDF2_ITERATIONS = 240000
 HEX_COLOR = re.compile(r'^#[0-9a-fA-F]{6}$')
 
@@ -59,8 +64,13 @@ def load_config(path):
 
 
 # ---------------------------------------------------------------- database
+#
+# Two backends share one interface. Queries are written once with "?" placeholders;
+# the PostgreSQL connection rewrites them to "%s". Times are stored as Unix seconds
+# (BIGINT) in both, and PostgreSQL also gets v_* views with real timestamps for
+# pgAdmin, Power BI or Grafana.
 
-SCHEMA = """
+SQLITE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS readings(
   ts INTEGER PRIMARY KEY,
   axle_l REAL NOT NULL, gearbox_l REAL NOT NULL, coolant_l REAL NOT NULL,
@@ -83,18 +93,129 @@ CREATE TABLE IF NOT EXISTS users(
   username TEXT PRIMARY KEY, salt BLOB NOT NULL, hash BLOB NOT NULL, iterations INTEGER NOT NULL);
 """
 
+PG_SCHEMA = [
+    """CREATE TABLE IF NOT EXISTS readings(
+         ts BIGINT PRIMARY KEY,
+         axle_l DOUBLE PRECISION NOT NULL, gearbox_l DOUBLE PRECISION NOT NULL,
+         coolant_l DOUBLE PRECISION NOT NULL,
+         n INTEGER NOT NULL CHECK (n > 0))""",
+    "CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    """CREATE TABLE IF NOT EXISTS events(
+         id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+         ts BIGINT NOT NULL,
+         tank_id SMALLINT NOT NULL CHECK (tank_id BETWEEN 1 AND 3),
+         state TEXT NOT NULL CHECK (state IN ('normal','low','critical','high')),
+         level DOUBLE PRECISION NOT NULL,
+         delivery TEXT,
+         acknowledged_at BIGINT, acknowledged_by TEXT, note TEXT)""",
+    "CREATE INDEX IF NOT EXISTS events_ts ON events(ts)",
+    """CREATE TABLE IF NOT EXISTS audit(
+         id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+         ts BIGINT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT)""",
+    "CREATE INDEX IF NOT EXISTS audit_ts ON audit(ts)",
+    """CREATE TABLE IF NOT EXISTS users(
+         username TEXT PRIMARY KEY, salt BYTEA NOT NULL, hash BYTEA NOT NULL,
+         iterations INTEGER NOT NULL)""",
+    """CREATE OR REPLACE VIEW v_readings AS
+         SELECT to_timestamp(ts) AS time, axle_l, gearbox_l, coolant_l, n FROM readings""",
+    """CREATE OR REPLACE VIEW v_events AS
+         SELECT id, to_timestamp(ts) AS time, tank_id,
+                (ARRAY['axle','gearbox','coolant'])[tank_id] AS tank, state, level, delivery,
+                to_timestamp(acknowledged_at) AS acknowledged_time, acknowledged_by, note
+         FROM events""",
+    """CREATE OR REPLACE VIEW v_audit AS
+         SELECT id, to_timestamp(ts) AS time, actor, action, detail FROM audit""",
+]
+
+
+class DatabaseError(Exception):
+    """The database could not be reached or rejected a statement.
+
+    bad_data is True when the statement itself was rejected (constraint, bad value),
+    False for outages such as a refused connection or a lost server.
+    """
+
+    def __init__(self, msg, bad_data=False):
+        super().__init__(msg)
+        self.bad_data = bad_data
+
+
+class _Conn:
+    """Thin wrapper so both drivers take "?" placeholders and return dict-like rows."""
+
+    def __init__(self, raw, paramstyle):
+        self.raw = raw
+        self.pg = paramstyle == 'format'
+
+    def execute(self, sql, params=()):
+        if self.pg:
+            if '%' in sql:
+                raise ValueError('literal % is not allowed in queries')
+            sql = sql.replace('?', '%s')
+        return self.raw.execute(sql, params)
+
 
 class Database:
-    def __init__(self, path):
-        self.path = path
-        with self.connect() as db:
-            db.execute('PRAGMA journal_mode=WAL')
-            db.executescript(SCHEMA)
+    kind = 'base'
 
+    def __init__(self):
+        self._ready = False
+        self._ready_lock = threading.Lock()
+
+    def describe(self):
+        raise NotImplementedError
+
+    def _open(self):
+        raise NotImplementedError
+
+    def _create_schema(self, conn):
+        raise NotImplementedError
+
+    def _driver_module(self):
+        raise NotImplementedError
+
+    def _driver_errors(self):
+        return (self._driver_module().Error,)
+
+    @contextlib.contextmanager
     def connect(self):
-        db = sqlite3.connect(self.path, timeout=10)
-        db.row_factory = sqlite3.Row
-        return db
+        """Yield a connection; commit on success, roll back on error, always close.
+
+        Driver errors are re-raised as DatabaseError so callers need one except clause.
+        """
+        try:
+            raw = self._open()
+        except self._driver_errors() as e:
+            raise self._wrap(e) from e
+        try:
+            conn = _Conn(raw, 'format' if self.kind == 'postgresql' else 'qmark')
+            if not self._ready:
+                with self._ready_lock:
+                    if not self._ready:
+                        self._create_schema(conn)
+                        raw.commit()
+                        self._ready = True
+            yield conn
+            raw.commit()
+        except self._driver_errors() as e:
+            self._rollback(raw)
+            raise self._wrap(e) from e
+        except BaseException:
+            self._rollback(raw)
+            raise
+        finally:
+            raw.close()
+
+    def _wrap(self, e):
+        mod = self._driver_module()
+        bad = isinstance(e, (mod.IntegrityError, mod.DataError))
+        return DatabaseError(str(e).strip() or e.__class__.__name__, bad_data=bad)
+
+    def _rollback(self, raw):
+        try:
+            raw.rollback()
+        except self._driver_errors():
+            pass  # connection already broken; close() below discards it
 
     def get_setting(self, key, default):
         with self.connect() as db:
@@ -110,6 +231,97 @@ class Database:
         with self.connect() as db:
             db.execute('INSERT INTO audit(ts,actor,action,detail) VALUES(?,?,?,?)',
                        (int(time.time()), actor, action, json.dumps(detail, ensure_ascii=False)))
+
+
+class SqliteDatabase(Database):
+    kind = 'sqlite'
+
+    def __init__(self, path):
+        super().__init__()
+        self.path = path
+
+    def describe(self):
+        return 'SQLite %s' % self.path
+
+    def _driver_module(self):
+        return sqlite3
+
+    def _open(self):
+        db = sqlite3.connect(self.path, timeout=10)
+        db.row_factory = sqlite3.Row
+        return db
+
+    def _create_schema(self, conn):
+        conn.raw.execute('PRAGMA journal_mode=WAL')
+        conn.raw.executescript(SQLITE_SCHEMA)
+
+
+class PostgresDatabase(Database):
+    kind = 'postgresql'
+
+    def __init__(self, settings):
+        super().__init__()
+        try:
+            import psycopg
+            from psycopg.rows import dict_row
+        except ImportError:
+            raise SystemExit('PostgreSQL needs the psycopg package. Run install.bat, or:\n'
+                             '  python -m pip install "psycopg[binary]"')
+        self.psycopg, self.dict_row = psycopg, dict_row
+        self.host = settings.get('host', '127.0.0.1')
+        self.port = int(settings.get('port', 5432))
+        self.dbname = settings.get('dbname', 'oil_stock')
+        self.user = settings.get('user', 'oil_ai')
+        self.schema = settings.get('schema', 'oil_ai')
+        if not re.fullmatch(r'[a-z_][a-z0-9_]{0,62}', self.schema):
+            raise SystemExit('config.json: database.schema must be lowercase letters, digits, _')
+
+    def describe(self):
+        return 'PostgreSQL %s@%s:%d/%s (schema %s)' % (self.user, self.host, self.port, self.dbname, self.schema)
+
+    def _driver_module(self):
+        return self.psycopg
+
+    def _open(self):
+        # The password comes from PGPASSWORD (server/.env) or the user's pgpass file.
+        return self.psycopg.connect(
+            host=self.host, port=self.port, dbname=self.dbname, user=self.user,
+            connect_timeout=5, application_name='oil_stock_ai', row_factory=self.dict_row,
+            options='-c search_path=%s' % self.schema)
+
+    def _create_schema(self, conn):
+        conn.raw.execute('CREATE SCHEMA IF NOT EXISTS %s' % self.schema)
+        for stmt in PG_SCHEMA:
+            conn.raw.execute(stmt)
+
+
+def open_database(cfg):
+    d = cfg.get('database', 'oil_stock.db')
+    if isinstance(d, str):
+        d = {'type': 'sqlite', 'path': d}
+    kind = d.get('type', 'sqlite')
+    if kind == 'sqlite':
+        path = d.get('path', 'oil_stock.db')
+        return SqliteDatabase(path if os.path.isabs(path) else os.path.join(HERE, path))
+    if kind == 'postgresql':
+        return PostgresDatabase(d)
+    raise SystemExit('config.json: database.type must be "postgresql" or "sqlite"')
+
+
+def load_env_file(path):
+    """Load KEY=VALUE lines into os.environ without overriding variables already set."""
+    if not os.path.exists(path):
+        return
+    with open(path, encoding='utf-8-sig') as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith('#') or '=' not in line:
+                continue
+            key, value = line.split('=', 1)
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in '"\'':
+                value = value[1:-1]
+            os.environ.setdefault(key.strip(), value)
 
 
 # ---------------------------------------------------------------- modbus
@@ -185,17 +397,87 @@ class App:
         self.cfg = cfg
         self.db = db
         self.lock = threading.Lock()
-        self.tank = db.get_setting('tank', DEFAULT_TANK)
+        self.tank = json.loads(json.dumps(DEFAULT_TANK))
+        self.loaded = False
         self.latest = None
         self.modbus_ok_ts = None
         self.modbus_error = 'not polled yet'
+        self.db_error = None
         self.bucket = None
         self.bucket_sum = [0.0, 0.0, 0.0]
         self.bucket_n = 0
-        self.committed = self._last_event_states()
+        self.committed = [None, None, None]
         self.pending = [(None, 0)] * 3
+        self.outbox = collections.deque()  # (sql, params) not yet written to the database
         self.sessions = {}
         self.stop = threading.Event()
+        self.load_state()
+
+    def load_state(self):
+        """Read tank settings and last event states. Retried by the poller until it works."""
+        try:
+            tank = self.db.get_setting('tank', DEFAULT_TANK)
+            committed = self._last_event_states()
+        except DatabaseError as e:
+            self.note_db_error(e)
+            return
+        with self.lock:
+            self.tank = tank
+            self.committed = committed
+            self.loaded = True
+        self.note_db_ok()
+
+    def note_db_error(self, e):
+        msg = str(e).splitlines()[0] if str(e) else e.__class__.__name__
+        with self.lock:
+            changed = msg != self.db_error
+            self.db_error = msg
+        if changed:
+            log('Database error: %s (readings are kept in memory and saved when it is back)' % msg)
+
+    def note_db_ok(self):
+        with self.lock:
+            was = self.db_error
+            self.db_error = None
+        if was:
+            log('Database OK again')
+
+    def save(self, sql, params):
+        """Queue a write and flush the queue. A database outage never loses or blocks readings."""
+        self.outbox.append((sql, params))
+        while len(self.outbox) > OUTBOX_MAX:
+            self.outbox.popleft()
+            log('Outbox full: dropped the oldest unsaved row')
+        self.flush_outbox()
+
+    def flush_outbox(self):
+        # Only the poller thread touches the outbox. Rows leave it only after their
+        # transaction committed, so a failed commit never loses a reading.
+        while self.outbox:
+            batch = list(itertools.islice(self.outbox, 500))
+            try:
+                self._write(batch)
+            except DatabaseError as e:
+                if not e.bad_data:
+                    self.note_db_error(e)  # outage: keep everything, retry next poll
+                    return
+                # A row the database rejects would block the queue forever: find and drop it.
+                batch = batch[:1]
+                try:
+                    self._write(batch)
+                except DatabaseError as e1:
+                    if not e1.bad_data:
+                        self.note_db_error(e1)
+                        return
+                    log('Dropped a row the database rejected: %s %r (%s)' % (batch[0][0], batch[0][1], e1))
+            for _ in batch:
+                self.outbox.popleft()
+        self.note_db_ok()
+
+    def _write(self, rows):
+        with self.db.connect() as db:
+            for sql, params in rows:
+                db.execute(sql, params)
 
     def _last_event_states(self):
         with self.db.connect() as db:
@@ -215,9 +497,19 @@ class App:
         interval = float(self.cfg['modbus']['poll_s'])
         while not self.stop.is_set():
             started = time.time()
-            self.poll_once()
+            try:
+                if not self.loaded:
+                    self.load_state()
+                self.poll_once()
+                self.flush_outbox()
+            except Exception:
+                # Never let one bad poll kill the poller thread.
+                log('ERROR in poller\n%s' % traceback.format_exc())
             self.stop.wait(max(0.5, interval - (time.time() - started)))
         self.flush_bucket()
+        self.flush_outbox()
+        if self.outbox:
+            log('Stopping with %d rows not saved (database offline)' % len(self.outbox))
 
     def poll_once(self):
         try:
@@ -252,13 +544,17 @@ class App:
     def flush_bucket(self):
         if self.bucket is None or not self.bucket_n:
             return
-        avg = [s / self.bucket_n for s in self.bucket_sum]
-        with self.db.connect() as db:
-            db.execute('INSERT OR REPLACE INTO readings(ts,axle_l,gearbox_l,coolant_l,n) VALUES(?,?,?,?,?)',
-                       (self.bucket, avg[0], avg[1], avg[2], self.bucket_n))
+        n = self.bucket_n
+        avg = [s / n for s in self.bucket_sum]
         self.bucket_n = 0
+        self.save('INSERT INTO readings(ts,axle_l,gearbox_l,coolant_l,n) VALUES(?,?,?,?,?) '
+                  'ON CONFLICT(ts) DO UPDATE SET axle_l=excluded.axle_l, gearbox_l=excluded.gearbox_l, '
+                  'coolant_l=excluded.coolant_l, n=excluded.n',
+                  (self.bucket, avg[0], avg[1], avg[2], n))
 
     def check_events(self, now, liters):
+        if not self.loaded:
+            return  # last states unknown until the database answers; avoid duplicate events
         with self.lock:
             s = {k: list(v) for k, v in self.tank.items()}
         for i, lt in enumerate(liters):
@@ -273,10 +569,9 @@ class App:
             self.committed[i] = state
             if first and state == 'normal':
                 continue
-            with self.db.connect() as db:
-                db.execute('INSERT INTO events(ts,tank_id,state,level) VALUES(?,?,?,?)',
-                           (int(now), i + 1, state, round(pct, 2)))
             log('Tank %s -> %s (%.1f%%)' % (TANK_IDS[i], state, pct))
+            self.save('INSERT INTO events(ts,tank_id,state,level) VALUES(?,?,?,?)',
+                      (int(now), i + 1, state, round(pct, 2)))
 
     # ---- views
     def latest_payload(self):
@@ -403,6 +698,9 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     return self.send_json(400, {'ok': False, 'error': 'invalid JSON'})
             self.route(method, path, parse_qs(url.query), body)
+        except DatabaseError as e:
+            log('Database error on %s %s: %s' % (method, self.path, e))
+            self.send_json(503, {'ok': False, 'error': 'Database offline. Check that PostgreSQL is running.'})
         except Exception:
             log('ERROR handling %s %s\n%s' % (method, self.path, traceback.format_exc()))
             self.send_json(500, {'ok': False, 'error': 'internal server error'})
@@ -478,17 +776,18 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- endpoints
     def health(self):
-        try:
-            with self.app.db.connect() as db:
-                db.execute('SELECT 1').fetchone()
-            db_ok = True
-        except sqlite3.Error:
-            db_ok = False
         app = self.app
+        try:
+            with app.db.connect() as db:
+                db.execute('SELECT 1').fetchone()
+            db_ok, db_err = True, None
+        except DatabaseError as e:
+            db_ok, db_err = False, str(e).splitlines()[0] if str(e) else 'offline'
         with app.lock:
             ok_ts, err = app.modbus_ok_ts, app.modbus_error
         self.send_json(200, {
-            'ok': True, 'database_online': db_ok, 'database_configured': True, 'database': 'sqlite',
+            'ok': True, 'database_online': db_ok, 'database_configured': True, 'database': app.db.kind,
+            'database_error': db_err, 'unsaved_rows': len(app.outbox),
             'ingest_configured': False,
             'modbus_online': ok_ts is not None and time.time() - ok_ts <= STALE_S,
             'modbus_error': err, 'last_reading_at': iso(ok_ts), 'server_time': iso(time.time())})
@@ -557,7 +856,8 @@ class Handler(BaseHTTPRequestHandler):
             cur = db.execute('UPDATE events SET acknowledged_at=?, acknowledged_by=?, note=? '
                              'WHERE id=? AND acknowledged_at IS NULL',
                              (int(time.time()), user, note.strip(), event_id))
-        if cur.rowcount == 0:
+            updated = cur.rowcount
+        if updated == 0:
             return self.send_json(409, {'ok': False, 'error': 'event not found or already acknowledged'})
         self.app.db.audit(user, 'event.ack', {'id': event_id, 'note': note.strip()})
         self.send_json(200, {'ok': True})
@@ -637,7 +937,11 @@ def set_password(db, username):
 
 
 def test_modbus(cfg, db):
-    caps = db.get_setting('tank', DEFAULT_TANK)['caps']
+    try:
+        caps = db.get_setting('tank', DEFAULT_TANK)['caps']
+    except DatabaseError as e:
+        print('(database offline, using default 15,000 L capacity: %s)' % str(e).splitlines()[0])
+        caps = DEFAULT_TANK['caps']
     mb = cfg['modbus']
     print('Reading ADAM at %s:%s unit %s ...' % (mb['host'], mb['port'], mb['unit']))
     try:
@@ -647,6 +951,67 @@ def test_modbus(cfg, db):
         return 1
     for i, k in enumerate(TANK_IDS):
         print('%-8s raw=%5d  %8.0f L  %5.1f%%' % (k, raws[i], liters[i], liters[i] / caps[i] * 100))
+    return 0
+
+
+def write_env_value(path, key, value):
+    """Set KEY=value in a .env file, keeping its other lines."""
+    lines = []
+    if os.path.exists(path):
+        with open(path, encoding='utf-8-sig') as f:
+            lines = [ln.rstrip('\r\n') for ln in f]
+    out, done = [], False
+    for ln in lines:
+        if ln.split('=', 1)[0].strip() == key:
+            if not done:
+                out.append('%s=%s' % (key, value))
+                done = True
+        else:
+            out.append(ln)
+    if not done:
+        out.append('%s=%s' % (key, value))
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(out) + '\n')
+
+
+def setup_postgres(db, env_path):
+    """Create the app's login role and database with an admin login, then the tables."""
+    if db.kind != 'postgresql':
+        raise SystemExit('config.json: set "database": {"type": "postgresql", ...} first')
+    for name in (db.user, db.dbname):
+        if not re.fullmatch(r'[a-z_][a-z0-9_]{0,62}', name):
+            raise SystemExit('config.json: database user and dbname must be lowercase letters, digits, _')
+    from psycopg import sql
+    print('PostgreSQL at %s:%d' % (db.host, db.port))
+    admin = input('Admin user [postgres]: ').strip() or 'postgres'
+    admin_pw = getpass.getpass('Password for %s (set when PostgreSQL was installed): ' % admin)
+    app_pw = os.environ.get('PGPASSWORD') or secrets.token_urlsafe(24)
+    try:
+        with db.psycopg.connect(host=db.host, port=db.port, dbname='postgres', user=admin,
+                                password=admin_pw, connect_timeout=5, autocommit=True) as c:
+            exists = c.execute('SELECT 1 FROM pg_roles WHERE rolname=%s', (db.user,)).fetchone()
+            verb = 'ALTER ROLE {} LOGIN PASSWORD {}' if exists else 'CREATE ROLE {} LOGIN PASSWORD {}'
+            c.execute(sql.SQL(verb).format(sql.Identifier(db.user), sql.Literal(app_pw)))
+            print('%s login role %s' % ('Updated' if exists else 'Created', db.user))
+            if c.execute('SELECT 1 FROM pg_database WHERE datname=%s', (db.dbname,)).fetchone():
+                print('Database %s already exists' % db.dbname)
+            else:
+                c.execute(sql.SQL("CREATE DATABASE {} OWNER {} ENCODING 'UTF8' TEMPLATE template0").format(
+                    sql.Identifier(db.dbname), sql.Identifier(db.user)))
+                print('Created database %s (UTF8)' % db.dbname)
+            c.execute(sql.SQL('GRANT CONNECT, CREATE ON DATABASE {} TO {}').format(
+                sql.Identifier(db.dbname), sql.Identifier(db.user)))
+    except db.psycopg.Error as e:
+        raise SystemExit('FAILED: %s' % ((str(e).strip().splitlines() or [e.__class__.__name__])[0]))
+    write_env_value(env_path, 'PGPASSWORD', app_pw)
+    os.environ['PGPASSWORD'] = app_pw
+    print('Saved the %s password in %s' % (db.user, env_path))
+    try:
+        with db.connect() as c:
+            c.execute('SELECT 1').fetchone()
+    except DatabaseError as e:
+        raise SystemExit('Role and database are ready, but creating tables failed: %s' % e)
+    print('Tables ready in schema %s. Done: run start_oil_ai.bat' % db.schema)
     return 0
 
 
@@ -662,16 +1027,22 @@ def main():
     ap.add_argument('--open', action='store_true', help='open the dashboard in the browser')
     ap.add_argument('--set-password', metavar='USER', help='create or change a login user')
     ap.add_argument('--test-modbus', action='store_true', help='read the ADAM once and exit')
+    ap.add_argument('--setup-postgres', action='store_true',
+                    help='create the PostgreSQL role, database and tables (asks for the admin password)')
     args = ap.parse_args()
 
+    env_path = os.path.join(HERE, '.env')
+    load_env_file(env_path)
     cfg = load_config(args.config)
-    db_path = cfg.get('database', 'oil_stock.db')
-    if not os.path.isabs(db_path):
-        db_path = os.path.join(HERE, db_path)
-    db = Database(db_path)
+    db = open_database(cfg)
 
-    if args.set_password:
-        return set_password(db, args.set_password)
+    try:
+        if args.setup_postgres:
+            return setup_postgres(db, env_path)
+        if args.set_password:
+            return set_password(db, args.set_password)
+    except DatabaseError as e:
+        raise SystemExit('Database error: %s\nIs PostgreSQL running? For a new install run setup_postgres.bat' % e)
     if args.test_modbus:
         return test_modbus(cfg, db)
 
@@ -692,7 +1063,7 @@ def main():
     server.allowed_hosts.update(h.lower() for h in cfg['http'].get('allowed_hosts', []))
     url = 'http://localhost:%d' % port
     log('OIL STOCK AI server on %s  (ADAM %s:%s, database %s)'
-        % (url, cfg['modbus']['host'], cfg['modbus']['port'], db_path))
+        % (url, cfg['modbus']['host'], cfg['modbus']['port'], db.describe()))
     if args.open:
         threading.Timer(1.0, webbrowser.open, args=(url,)).start()
     try:

@@ -1,6 +1,6 @@
 {
   "http": { "bind": "127.0.0.1", "port": 8095 },
-  "database": "oil_stock.db",
+  "database": { "type": "postgresql", "host": "127.0.0.1", "port": 5432, "dbname": "oil_stock", "user": "oil_ai", "schema": "oil_ai" },
   "modbus": { "host": "192.168.100.40", "port": 502, "unit": 1, "timeout_s": 2, "poll_s": 5 },
   "tanks": [
     { "id": "axle",    "register": 0, "raw_at_zero": 33544.6, "liters_per_count": 4.7453 },
