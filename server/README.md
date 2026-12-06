@@ -131,6 +131,15 @@ The server sends the alerts itself, so they work with the dashboard closed.
 - Tokens and the SMTP password are stored in the database. They are never sent
   back to the browser.
 
+## Display
+
+- The page always opens in the **กลาง** (medium) tone. Other tones stay one click away.
+- **ปรับแต่ง** (Appearance) sets the font (IBM Plex Sans Thai, Sarabun, Prompt, …),
+  the text size (เล็ก / กลาง / ใหญ่ / ใหญ่มาก) and the background tint. These are
+  saved per browser. Web fonts need internet. Without it, pick
+  **Tahoma / Leelawadee**, which is installed on Windows.
+- The sidebar shows the ADAM-6017 IP and port from `config.json`, and whether it answers.
+
 ## Not done yet
 
 - The Gear Box sight gauge (ลูกดิ่ง) reads about 4,500 L, but the meter reads

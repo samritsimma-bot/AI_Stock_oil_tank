@@ -1128,7 +1128,9 @@ class Handler(BaseHTTPRequestHandler):
             'database_error': db_err, 'unsaved_rows': len(app.outbox),
             'ingest_configured': False,
             'modbus_online': ok_ts is not None and time.time() - ok_ts <= STALE_S,
-            'modbus_error': err, 'last_reading_at': iso(ok_ts), 'server_time': iso(time.time())})
+            'modbus_error': err, 'modbus_host': app.cfg['modbus']['host'],
+            'modbus_port': int(app.cfg['modbus']['port']),
+            'last_reading_at': iso(ok_ts), 'server_time': iso(time.time())})
 
     def latest(self):
         payload, err = self.app.latest_payload()
