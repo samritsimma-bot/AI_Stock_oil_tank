@@ -138,7 +138,10 @@ The server sends the alerts itself, so they work with the dashboard closed.
   the text size (เล็ก / กลาง / ใหญ่ / ใหญ่มาก) and the background tint. These are
   saved per browser. Web fonts need internet. Without it, pick
   **Tahoma / Leelawadee**, which is installed on Windows.
-- The sidebar shows the ADAM-6017 IP and port from `config.json`, and whether it answers.
+- The sidebar shows the ADAM-6017 IP and port from `config.json`, the database,
+  and whether each one answers.
+- On the 3D page, after 30 s with no mouse, touch or key input, the view goes back
+  to the overview and rotates. Any input stops the rotation.
 
 ## Not done yet
 
