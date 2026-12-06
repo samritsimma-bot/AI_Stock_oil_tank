@@ -133,7 +133,8 @@ The server sends the alerts itself, so they work with the dashboard closed.
 
 ## Display
 
-- The page always opens in the **กลาง** (medium) tone. Other tones stay one click away.
+- The page always opens in the **ขาว-แดง** (plant: white and crimson) tone. The other
+  tones (อ่อน, กลาง, เข้ม, โฮโล) stay one click away.
 - **ปรับแต่ง** (Appearance) sets the font (IBM Plex Sans Thai, Sarabun, Prompt, …),
   the text size (เล็ก / กลาง / ใหญ่ / ใหญ่มาก) and the background tint. These are
   saved per browser. Web fonts need internet. Without it, pick
