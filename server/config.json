@@ -1,0 +1,10 @@
+{
+  "http": { "bind": "127.0.0.1", "port": 8095 },
+  "database": "oil_stock.db",
+  "modbus": { "host": "192.168.100.40", "port": 502, "unit": 1, "timeout_s": 2, "poll_s": 5 },
+  "tanks": [
+    { "id": "axle",    "register": 0, "raw_at_zero": 33544.6, "liters_per_count": 4.7453 },
+    { "id": "gearbox", "register": 1, "raw_at_zero": 33544.6, "liters_per_count": 4.7453 },
+    { "id": "coolant", "register": 2, "raw_at_zero": 33544.6, "liters_per_count": 4.7453 }
+  ]
+}

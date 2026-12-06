@@ -1,0 +1,4 @@
+server/oil_stock.db
+server/oil_stock.db-wal
+server/oil_stock.db-shm
+__pycache__/
