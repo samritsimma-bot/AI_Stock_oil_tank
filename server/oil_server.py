@@ -1400,15 +1400,65 @@ class OilHTTPServer(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
+LOCAL_BINDS = ('127.0.0.1', 'localhost', '::1')
+
+
+def lan_addresses(probe_host):
+    """IPv4 addresses other PCs can use to reach this one (no packets are sent)."""
+    found = set()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            found.add(info[4][0])
+    except OSError:
+        pass
+    # The interface that routes to the ADAM is the plant LAN one. A UDP connect
+    # only picks the route; it does not send anything.
+    for target in (probe_host, '8.8.8.8'):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+                u.connect((target, 9))
+                found.add(u.getsockname()[0])
+        except OSError:
+            pass
+    return sorted(a for a in found if not a.startswith(('127.', '169.254.', '0.')))
+
+
+def set_lan(path, on):
+    """Switch http.bind in config.json between this PC only and the whole LAN."""
+    with open(path, encoding='utf-8') as f:
+        text = f.read()
+    new_bind = '0.0.0.0' if on else '127.0.0.1'
+    text, n = re.subn(r'("bind"\s*:\s*")[^"]*(")', r'\g<1>%s\g<2>' % new_bind, text, count=1)
+    if n != 1:
+        raise SystemExit('config.json: no "http": {"bind": ...} entry found')
+    json.loads(text)  # never write a broken file
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(text)
+    cfg = load_config(path)
+    port = int(cfg['http']['port'])
+    if on:
+        print('LAN access ON. Restart start_oil_ai.bat, then open from another PC:')
+        for a in lan_addresses(cfg['modbus']['host']):
+            print('   http://%s:%d' % (a, port))
+        print('   http://%s:%d' % (socket.gethostname(), port))
+    else:
+        print('LAN access OFF. Only this PC: http://localhost:%d  (restart start_oil_ai.bat)' % port)
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description='OIL STOCK AI plant server')
     ap.add_argument('--config', default=os.path.join(HERE, 'config.json'))
     ap.add_argument('--open', action='store_true', help='open the dashboard in the browser')
     ap.add_argument('--set-password', metavar='USER', help='create or change a login user')
     ap.add_argument('--test-modbus', action='store_true', help='read the ADAM once and exit')
+    ap.add_argument('--lan', choices=('on', 'off'),
+                    help='allow other PCs on the LAN to open the dashboard (on) or only this PC (off)')
     ap.add_argument('--setup-postgres', action='store_true',
                     help='create the PostgreSQL role, database and tables (asks for the admin password)')
     args = ap.parse_args()
+    if args.lan:
+        return set_lan(args.config, args.lan == 'on')
 
     env_path = os.path.join(HERE, '.env')
     load_env_file(env_path)
@@ -1443,6 +1493,11 @@ def main():
     url = 'http://localhost:%d' % port
     log('OIL STOCK AI server on %s  (ADAM %s:%s, database %s)'
         % (url, cfg['modbus']['host'], cfg['modbus']['port'], db.describe()))
+    if bind not in LOCAL_BINDS:
+        # Open to the LAN: accept this PC's own addresses and name in the Host header.
+        names = lan_addresses(cfg['modbus']['host']) + [socket.gethostname()]
+        server.allowed_hosts.update('%s:%d' % (n.lower(), port) for n in names)
+        log('Other PCs on the LAN: %s' % '  '.join('http://%s:%d' % (n, port) for n in names))
     if args.open:
         threading.Timer(1.0, webbrowser.open, args=(url,)).start()
     try:

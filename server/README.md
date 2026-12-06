@@ -102,10 +102,17 @@ Use the folder of your installed PostgreSQL version.
 
 ## Security
 
-- The web server listens on 127.0.0.1 only, so only this PC can open the
-  dashboard. To allow other PCs, set `"bind": "0.0.0.0"` and list the names
-  they use in `"allowed_hosts"`, e.g. `["192.168.100.152:8095"]`. Also open
-  the port in Windows Firewall.
+- By default the web server listens on 127.0.0.1 only, so only this PC can
+  open the dashboard.
+- **Open from other PCs:** run `enable_lan.bat` (it asks for administrator
+  rights once), then restart `start_oil_ai.bat`. It sets `"bind": "0.0.0.0"`,
+  opens TCP 8095 in Windows Firewall for the local subnet only, and prints the
+  address to use, e.g. `http://192.168.100.x:8095`. The server accepts this
+  PC's own IP addresses and name. For any other name, add it to
+  `"allowed_hosts"`, e.g. `["oilpc.plant.local:8095"]`.
+  `disable_lan.bat` undoes both.
+- Viewing needs no login. Settings need a login. The connection is plain
+  HTTP, so use it only on the plant LAN.
 - The app uses its own `oil_ai` role, not `postgres`. That role owns only the
   `oil_stock` database.
 - The server only reads from the ADAM. It never writes to it.
@@ -141,7 +148,7 @@ The server sends the alerts itself, so they work with the dashboard closed.
   **Tahoma / Leelawadee**, which is installed on Windows.
 - The sidebar shows the ADAM-6017 IP and port from `config.json`, the database,
   and whether each one answers.
-- On the 3D page, after 30 s with no mouse, touch or key input, the view goes back
+- On the 3D page, after 15 s with no click, drag, wheel, touch or key input, the view goes back
   to the overview and rotates. Any input stops the rotation.
 
 ## Not done yet
