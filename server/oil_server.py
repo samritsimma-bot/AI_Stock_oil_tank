@@ -7,6 +7,8 @@ the psycopg package; everything else is the standard library.
 import argparse
 import collections
 import contextlib
+import email.message
+import email.utils
 import getpass
 import hashlib
 import hmac
@@ -14,15 +16,20 @@ import itertools
 import json
 import math
 import os
+import queue
 import re
 import secrets
+import smtplib
 import socket
+import ssl
 import sqlite3
 import struct
 import sys
 import threading
 import time
 import traceback
+import urllib.error
+import urllib.request
 import webbrowser
 from datetime import datetime, timezone
 from http.cookies import SimpleCookie
@@ -411,6 +418,7 @@ class App:
         self.outbox = collections.deque()  # (sql, params) not yet written to the database
         self.sessions = {}
         self.stop = threading.Event()
+        self.alerts = Alerts(db)
         self.load_state()
 
     def load_state(self):
@@ -418,6 +426,7 @@ class App:
         try:
             tank = self.db.get_setting('tank', DEFAULT_TANK)
             committed = self._last_event_states()
+            self.alerts.load()
         except DatabaseError as e:
             self.note_db_error(e)
             return
@@ -572,6 +581,7 @@ class App:
             log('Tank %s -> %s (%.1f%%)' % (TANK_IDS[i], state, pct))
             self.save('INSERT INTO events(ts,tank_id,state,level) VALUES(?,?,?,?)',
                       (int(now), i + 1, state, round(pct, 2)))
+            self.alerts.notify(i, state, pct, lt, s, now)
 
     # ---- views
     def latest_payload(self):
@@ -605,6 +615,333 @@ class App:
     def end_session(self, token):
         with self.lock:
             self.sessions.pop(token, None)
+
+
+# ---------------------------------------------------------------- alerts (LINE + e-mail)
+#
+# The server sends alerts itself when a tank's state changes (already debounced by
+# EVENT_CONFIRM_POLLS), so alerts work with the dashboard closed and never repeat
+# because several browser tabs are open. Secrets (tokens, SMTP password) are stored in
+# the database settings table and never sent back to the browser.
+
+LINE_PUSH_URL = os.environ.get('OIL_LINE_PUSH_URL', 'https://api.line.me/v2/bot/message/push')
+LINE_ID = re.compile(r'^[UCR][0-9a-f]{32}$')
+LINE_MAX_TARGETS = 5
+MAIL_MAX_TO = 10
+EMAIL_RE = re.compile(r'^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$')
+HOST_RE = re.compile(r'^[A-Za-z0-9.-]{1,253}$')
+ALERT_REPEAT_S = 600  # same tank and channel: at most one low/high/normal alert per 10 min
+TANK_NAMES = ['Axle Oil', 'Gear Box Oil', 'Coolant']
+ALERT_STATE = {  # state -> (icon, Thai title, action, flag)
+    'low': ('🟡', 'ระดับต่ำ', 'ควรวางแผนสั่งเติม', 'low'),
+    'high': ('🟡', 'ระดับสูง', 'ระวังล้นถังขณะเติม', 'low'),
+    'critical': ('🔴', 'วิกฤต', 'สั่งเติมด่วน', 'crit'),
+    'normal': ('🟢', 'กลับสู่ปกติ', '', 'ok'),
+}
+DEFAULT_FLAGS = {'low': True, 'crit': True, 'ok': False}
+
+
+def thai_time(ts):
+    t = time.localtime(ts)
+    return '%02d/%02d/%d %02d:%02d น.' % (t.tm_mday, t.tm_mon, t.tm_year + 543, t.tm_hour, t.tm_min)
+
+
+def mask_line_id(i):
+    return i[:5] + '…' + i[-4:]
+
+
+def _clean_flags(body, old):
+    flags = body.get('flags') if isinstance(body.get('flags'), dict) else {}
+    return {k: bool(flags.get(k, old.get(k, DEFAULT_FLAGS[k]))) for k in DEFAULT_FLAGS}
+
+
+class Channel:
+    """One alert channel. Subclasses define DEFAULT, configured(), public(), parse() and deliver()."""
+    key = ''
+    DEFAULT = {}
+
+    def __init__(self, db):
+        self.db = db
+        self.lock = threading.Lock()
+        self.cfg = self._default()
+        self.last = None
+        self.failed = False
+        self.last_sent = [0.0, 0.0, 0.0]
+
+    def _default(self):
+        return json.loads(json.dumps(self.DEFAULT))
+
+    def load(self):
+        cfg = self.db.get_setting(self.key, self.DEFAULT)
+        with self.lock:
+            self.cfg = {**self._default(), **cfg}
+
+    def snapshot(self):
+        with self.lock:
+            return json.loads(json.dumps(self.cfg))
+
+    def status(self):
+        c = self.snapshot()
+        with self.lock:
+            last, failed = self.last, self.failed
+        return {'ok': True, 'configured': self.configured(c), 'enabled': bool(c['enabled']),
+                'flags': dict(c['flags']), 'last': last, 'failed': failed, **self.public(c)}
+
+    def configure(self, body):
+        if not isinstance(body, dict):
+            raise ValueError('invalid request')
+        old = self.snapshot()
+        cfg = self.parse(body, old)
+        cfg['enabled'] = bool(body.get('enabled'))
+        cfg['flags'] = _clean_flags(body, old['flags'])
+        if cfg['enabled'] and not self.configured(cfg):
+            raise ValueError(self.NOT_READY)
+        self.db.set_setting(self.key, cfg)
+        with self.lock:
+            self.cfg = cfg
+        return cfg
+
+    def clear(self):
+        cfg = self._default()
+        self.db.set_setting(self.key, cfg)
+        with self.lock:
+            self.cfg, self.last, self.failed = cfg, None, False
+
+    def wants(self, i, state, flag, now):
+        c = self.snapshot()
+        if not (c['enabled'] and self.configured(c) and c['flags'].get(flag)):
+            return False
+        with self.lock:
+            if state != 'critical' and now - self.last_sent[i] < ALERT_REPEAT_S:
+                log('%s: skipped %s %s (already alerted less than %d min ago)'
+                    % (self.key, TANK_IDS[i], state, ALERT_REPEAT_S // 60))
+                return False
+            self.last_sent[i] = now
+        return True
+
+    def send_now(self, subject, text):
+        """Deliver to every recipient and remember the result. Returns (sent, total, errors)."""
+        c = self.snapshot()
+        if not self.configured(c):
+            return 0, 0, [self.NOT_READY]
+        sent, total, errors = self.deliver(c, subject, text)
+        with self.lock:
+            self.failed = bool(errors)
+            self.last = ('ส่งล่าสุด %s • สำเร็จ %d/%d' % (thai_time(time.time()), sent, total)
+                         + (' • ' + errors[0] if errors else ''))
+        if errors:
+            log('%s send failed: %s' % (self.key, '; '.join(errors)))
+        return sent, total, errors
+
+
+class LineChannel(Channel):
+    key = 'line'
+    DEFAULT = {'targets': [], 'enabled': False, 'flags': dict(DEFAULT_FLAGS)}
+    NOT_READY = 'ใส่ Channel access token และ User ID / Group ID ก่อน'
+
+    def configured(self, c):
+        return bool(c['targets'])
+
+    def public(self, c):
+        return {'targets': [{'to': t['to'], 'token_hint': '…' + t['token'][-4:]} for t in c['targets']],
+                'recipients': len(c['targets'])}
+
+    def parse(self, body, old):
+        rows = body.get('targets')
+        if rows is None:  # single token/to form
+            rows = [{'token': body.get('token'), 'to': body.get('to')}]
+        if not isinstance(rows, list):
+            raise ValueError('targets must be a list')
+        saved = {t['to']: t['token'] for t in old['targets']}
+        targets, prev_token = [], None
+        for n, row in enumerate(rows, 1):
+            if not isinstance(row, dict):
+                raise ValueError('invalid row %d' % n)
+            token = row.get('token') or ''
+            to = row.get('to') or ''
+            if not isinstance(token, str) or not isinstance(to, str):
+                raise ValueError('แถว %d: token และ ID ต้องเป็นข้อความ' % n)
+            token, to = token.strip(), to.strip()
+            if not to:
+                if token:
+                    raise ValueError('แถว %d: ใส่ User ID / Group ID ด้วย' % n)
+                continue
+            if not LINE_ID.match(to):
+                raise ValueError('แถว %d: ID ไม่ถูกต้อง • ต้องขึ้นต้นด้วย U, C หรือ R ตามด้วย 32 ตัวอักษร '
+                                 '(ไม่ใช่ชื่อ LINE หรือเบอร์โทร)' % n)
+            if token and (not 20 <= len(token) <= 400 or re.search(r'\s', token)):
+                raise ValueError('แถว %d: Channel access token ไม่ถูกต้อง' % n)
+            token = token or saved.get(to) or prev_token
+            if not token:
+                raise ValueError('แถว %d: ใส่ Channel access token' % n)
+            prev_token = token
+            if any(t['to'] == to and t['token'] == token for t in targets):
+                continue
+            targets.append({'token': token, 'to': to})
+        if len(targets) > LINE_MAX_TARGETS:
+            raise ValueError('ใส่ได้สูงสุด %d แถว • ถ้าคนเยอะให้ใช้ Group ID' % LINE_MAX_TARGETS)
+        return {'targets': targets}
+
+    def _push(self, token, to, text):
+        req = urllib.request.Request(
+            LINE_PUSH_URL, method='POST',
+            data=json.dumps({'to': to, 'messages': [{'type': 'text', 'text': text}]}).encode('utf-8'),
+            headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token})
+        try:
+            with urllib.request.urlopen(req, timeout=8) as r:
+                r.read()
+            return None
+        except urllib.error.HTTPError as e:
+            try:
+                msg = json.loads(e.read().decode('utf-8', 'replace')).get('message', '')
+            except ValueError:
+                msg = ''
+            who = mask_line_id(to)
+            if e.code == 401:
+                return '%s: Token ไม่ถูกต้องหรือหมดอายุ (HTTP 401)' % who
+            if e.code == 429:
+                return '%s: โควตาข้อความ LINE เต็ม หรือส่งถี่เกินไป (HTTP 429)' % who
+            if e.code == 400 and "'to'" in msg:
+                return '%s: ID ไม่ถูกต้อง หรือยังไม่ได้เพิ่ม OA เป็นเพื่อน/เชิญเข้ากลุ่ม (HTTP 400)' % who
+            return '%s: LINE HTTP %d %s' % (who, e.code, msg[:120])
+        except (OSError, ValueError) as e:
+            return 'ส่งไม่ถึง LINE: %s (เครื่องนี้ออกอินเทอร์เน็ตได้ไหม?)' % (getattr(e, 'reason', None) or e)
+
+    def deliver(self, c, subject, text):
+        errors = [err for err in (self._push(t['token'], t['to'], text) for t in c['targets']) if err]
+        return len(c['targets']) - len(errors), len(c['targets']), errors
+
+
+class MailChannel(Channel):
+    key = 'mail'
+    DEFAULT = {'host': '', 'port': 587, 'security': 'starttls', 'user': '', 'password': '',
+               'sender': '', 'to': [], 'enabled': False, 'flags': dict(DEFAULT_FLAGS)}
+    NOT_READY = 'ใส่ SMTP server, ผู้ส่ง และผู้รับก่อน'
+
+    def configured(self, c):
+        return bool(c['host'] and c['sender'] and c['to'])
+
+    def public(self, c):
+        return {'host': c['host'], 'port': c['port'], 'security': c['security'], 'user': c['user'],
+                'sender': c['sender'], 'to': list(c['to']), 'password_set': bool(c['password']),
+                'recipients': len(c['to'])}
+
+    def parse(self, body, old):
+        def text(k, limit=254):
+            v = body.get(k, old.get(k))
+            if v is None:
+                v = ''
+            if not isinstance(v, str) or len(v) > limit or re.search(r'[\r\n]', v):
+                raise ValueError('%s ไม่ถูกต้อง' % k)
+            return v.strip()
+        host = text('host')
+        if host and not HOST_RE.match(host):
+            raise ValueError('SMTP server ไม่ถูกต้อง เช่น smtp.office365.com')
+        try:
+            port = int(body.get('port', old['port']))
+        except (TypeError, ValueError):
+            raise ValueError('Port ต้องเป็นตัวเลข')
+        if not 1 <= port <= 65535:
+            raise ValueError('Port ต้องอยู่ระหว่าง 1-65535')
+        security = body.get('security', old['security'])
+        if security not in ('starttls', 'ssl', 'none'):
+            raise ValueError('security ต้องเป็น starttls, ssl หรือ none')
+        user, sender = text('user'), text('sender')
+        if sender and not EMAIL_RE.match(sender):
+            raise ValueError('อีเมลผู้ส่งไม่ถูกต้อง')
+        pw = body.get('password') or ''
+        if not isinstance(pw, str) or len(pw) > 256:
+            raise ValueError('รหัสผ่านไม่ถูกต้อง')
+        password = pw or (old['password'] if user == old['user'] and host == old['host'] else '')
+        to_raw = body.get('to', ','.join(old['to']))
+        if isinstance(to_raw, list):
+            to_raw = ','.join(str(x) for x in to_raw)
+        if not isinstance(to_raw, str):
+            raise ValueError('ผู้รับไม่ถูกต้อง')
+        to = list(dict.fromkeys(x for x in re.split(r'[\s,;]+', to_raw.strip()) if x))
+        bad = [x for x in to if not EMAIL_RE.match(x)]
+        if bad:
+            raise ValueError('อีเมลผู้รับไม่ถูกต้อง: %s' % ', '.join(bad[:3]))
+        if len(to) > MAIL_MAX_TO:
+            raise ValueError('ใส่ผู้รับได้สูงสุด %d อีเมล' % MAIL_MAX_TO)
+        return {'host': host, 'port': port, 'security': security, 'user': user, 'password': password,
+                'sender': sender, 'to': to}
+
+    def deliver(self, c, subject, text):
+        msg = email.message.EmailMessage()
+        msg['Subject'] = subject
+        msg['From'] = c['sender']
+        msg['To'] = ', '.join(c['to'])
+        msg['Date'] = email.utils.formatdate(localtime=True)
+        msg.set_content(text + '\n\n-- \nOIL STOCK AI • ส่งอัตโนมัติจาก server หน้างาน\n')
+        try:
+            ctx = ssl.create_default_context()
+            if c['security'] == 'ssl':
+                server = smtplib.SMTP_SSL(c['host'], c['port'], timeout=15, context=ctx)
+            else:
+                server = smtplib.SMTP(c['host'], c['port'], timeout=15)
+            with server:
+                if c['security'] == 'starttls':
+                    server.starttls(context=ctx)
+                if c['user']:
+                    server.login(c['user'], c['password'])
+                refused = server.send_message(msg)
+        except smtplib.SMTPAuthenticationError:
+            return 0, len(c['to']), ['อีเมล/รหัสผ่าน SMTP ไม่ถูกต้อง (Gmail และ Office 365 อาจต้องใช้ App Password)']
+        except (smtplib.SMTPException, OSError) as e:
+            return 0, len(c['to']), ['ส่งอีเมลไม่สำเร็จ: %s (เช็ค SMTP server / port / security)'
+                                     % (str(e).strip() or e.__class__.__name__)]
+        errors = ['%s: %s' % (k, v[1].decode('utf-8', 'replace') if isinstance(v[1], bytes) else v[1])
+                  for k, v in (refused or {}).items()]
+        return len(c['to']) - len(errors), len(c['to']), errors
+
+
+class Alerts:
+    def __init__(self, db):
+        self.channels = {'line': LineChannel(db), 'mail': MailChannel(db)}
+        self.queue = queue.Queue(maxsize=50)
+        threading.Thread(target=self._worker, name='alert-sender', daemon=True).start()
+
+    def load(self):
+        for ch in self.channels.values():
+            ch.load()
+
+    def _worker(self):
+        while True:
+            ch, subject, text = self.queue.get()
+            try:
+                ch.send_now(subject, text)
+            except Exception:
+                log('ERROR in alert sender\n%s' % traceback.format_exc())
+
+    def notify(self, i, state, pct, liters, settings, now):
+        """Queue alerts for a confirmed state change of tank i on every channel that wants it."""
+        icon, title, action, flag = ALERT_STATE[state]
+        cap = settings['caps'][i]
+        subject = '[OIL STOCK AI] %s: %s %.1f%%' % (title, TANK_NAMES[i], pct)
+        lines = ['%s OIL STOCK AI • %s' % (icon, title),
+                 'ถัง %s' % TANK_NAMES[i],
+                 'ระดับ %.1f%% • %s / %s L' % (pct, format(round(liters), ','), format(round(cap), ',')),
+                 'เกณฑ์: ต่ำ %g%% • วิกฤต %g%% • สูง %g%%'
+                 % (settings['low'][i], settings['critical'][i], settings['high'][i])]
+        if action:
+            lines.append('→ ' + action)
+        lines.append(thai_time(now))
+        text = '\n'.join(lines)
+        for ch in self.channels.values():
+            if ch.wants(i, state, flag, now):
+                try:
+                    self.queue.put_nowait((ch, subject, text))
+                except queue.Full:
+                    log('%s: queue full, alert dropped' % ch.key)
+
+    @staticmethod
+    def test_message():
+        subject = '[OIL STOCK AI] ทดสอบการแจ้งเตือน'
+        text = ('✅ OIL STOCK AI • ทดสอบการแจ้งเตือน\n'
+                'ถ้าเห็นข้อความนี้ แปลว่าการตั้งค่าถูกต้อง (ข้อความทดสอบ ไม่ใช่ค่าจริง)\n'
+                + thai_time(time.time()))
+        return subject, text
 
 
 def hash_password(password, salt, iterations):
@@ -710,8 +1047,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_index()
         if not path.startswith('/api/'):
             return self.send_json(404, {'ok': False, 'error': 'not found'})
-        if path.startswith('/api/line/'):
-            return self.send_json(501, {'ok': False, 'error': 'LINE alerts are not configured on this server yet'})
+        m = re.fullmatch(r'/api/(line|mail)/(status|config|test|sample|clear)', path)
+        if m:
+            return self.alert_api(m.group(1), m.group(2), method, body)
         m = re.fullmatch(r'/api/plans/([0-2])', path)
         if method == 'POST' and m:
             return self.save_plan(int(m.group(1)), body)
@@ -895,6 +1233,38 @@ class Handler(BaseHTTPRequestHandler):
         if user:
             self.app.db.audit(user, 'logout')
         self.send_json(200, {'ok': True}, cookie='oilsid=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0')
+
+    def alert_api(self, key, action, method, body):
+        ch = self.app.alerts.channels[key]
+        if action == 'status' and method == 'GET':
+            return self.send_json(200, ch.status())
+        if action == 'sample' and method == 'POST':
+            # Old dashboards pushed samples to trigger alerts; the server now alerts by itself.
+            return self.send_json(200, ch.status())
+        if method != 'POST' or action in ('status', 'sample'):
+            return self.send_json(405, {'ok': False, 'error': 'method not allowed'})
+        user = self.require_user()
+        if not user:
+            return
+        if action == 'config':
+            try:
+                cfg = ch.configure(body)
+            except ValueError as e:
+                return self.send_json(400, {'ok': False, 'error': str(e)})
+            detail = {k: v for k, v in ch.public(cfg).items() if k != 'targets'}
+            detail.update(enabled=cfg['enabled'], flags=cfg['flags'])
+            self.app.db.audit(user, key + '.config', detail)
+            return self.send_json(200, ch.status())
+        if action == 'clear':
+            ch.clear()
+            self.app.db.audit(user, key + '.clear')
+            return self.send_json(200, ch.status())
+        subject, text = Alerts.test_message()
+        sent, total, errors = ch.send_now(subject, text)
+        self.app.db.audit(user, key + '.test', {'sent': sent, 'total': total})
+        if errors:
+            return self.send_json(502, {'ok': False, 'error': errors[0], 'sent': sent, 'total': total})
+        return self.send_json(200, {'ok': True, 'sent': sent, 'total': total, **ch.status()})
 
     def get_tank(self):
         with self.app.lock:

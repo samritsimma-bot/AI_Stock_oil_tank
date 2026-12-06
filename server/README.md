@@ -110,8 +110,28 @@ Use the folder of your installed PostgreSQL version.
   `oil_stock` database.
 - The server only reads from the ADAM. It never writes to it.
 
+## Alerts (LINE and e-mail)
+
+Set them up in the dashboard: **ตั้งค่าระบบ** (Settings). You must log in first.
+The server sends the alerts itself, so they work with the dashboard closed.
+
+- A tank alerts when its state changes: low, high, critical, or back to normal.
+  The change must hold for 6 readings (30 s) first.
+- The same tank sends at most 1 low, high or normal alert per 10 minutes on each
+  channel. Critical alerts always go out.
+- **LINE Messaging API**: up to 5 rows. Each row is a channel access token plus a
+  User ID, Group ID or Room ID (`U…`, `C…`, `R…`). If you leave a row's token
+  blank, it uses the token of the row above. The recipient must add the Official
+  Account as a friend, or invite it to the group. The free plan has a monthly
+  message quota.
+- **E-mail (SMTP)**: up to 10 recipients.
+  - Office 365: `smtp.office365.com`, port 587, STARTTLS. The admin must enable
+    SMTP AUTH for the mailbox.
+  - Gmail: `smtp.gmail.com`, port 587, STARTTLS, with an App Password.
+- Tokens and the SMTP password are stored in the database. They are never sent
+  back to the browser.
+
 ## Not done yet
 
-- LINE alerts: the endpoints return 501.
 - The Gear Box sight gauge (ลูกดิ่ง) reads about 4,500 L, but the meter reads
   about 13,237 L. Check whether the float is stuck.
