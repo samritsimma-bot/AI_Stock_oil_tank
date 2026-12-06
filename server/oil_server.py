@@ -1392,6 +1392,13 @@ class OilHTTPServer(ThreadingHTTPServer):
     # refuse instead so a double-started server fails loudly.
     allow_reuse_address = os.name != 'nt'
 
+    def handle_error(self, request, client_address):
+        # A browser that closes a tab or reloads drops its connection
+        # (WinError 10053/10054). That is normal: don't print a traceback.
+        if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
 
 def main():
     ap = argparse.ArgumentParser(description='OIL STOCK AI plant server')
