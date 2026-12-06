@@ -24,7 +24,10 @@ Radar sensors → Red Lion meters → ADAM-6017-D ch0/1/2 (4-20 mA)
 5. Run **`test_adam.bat`**. Compare raw, liters and % with the Red Lion meters.
 6. Run **`set_password.bat`** to create a dashboard login (e.g. `admin`).
 7. Run **`start_oil_ai.bat`**. Keep its window open; closing it stops the server.
-   To start it at boot, put a shortcut to it in `shell:startup`.
+   If the server crashes, the window starts it again after 10 s.
+8. Run **`install_autostart.bat`** once so the server starts after Windows login.
+   PostgreSQL is a Windows service and starts by itself. If the PC must run
+   without anyone logging in, set Windows auto-login (`netplwiz`) or ask IT.
 
 ## What is stored (schema `oil_ai`)
 
@@ -105,7 +108,8 @@ Use the folder of your installed PostgreSQL version.
 - By default the web server listens on 127.0.0.1 only, so only this PC can
   open the dashboard.
 - **Open from other PCs:** run `enable_lan.bat` (it asks for administrator
-  rights once), then restart `start_oil_ai.bat`. It sets `"bind": "0.0.0.0"`,
+  rights once), then restart `start_oil_ai.bat`. It writes
+  `OIL_HTTP_BIND=0.0.0.0` to `server/.env` (an update does not overwrite it),
   opens TCP 8095 in Windows Firewall for the local subnet only, and prints the
   address to use, e.g. `http://192.168.100.x:8095`. The server accepts this
   PC's own IP addresses and name. For any other name, add it to

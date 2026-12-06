@@ -1423,18 +1423,30 @@ def lan_addresses(probe_host):
     return sorted(a for a in found if not a.startswith(('127.', '169.254.', '0.')))
 
 
-def set_lan(path, on):
-    """Switch http.bind in config.json between this PC only and the whole LAN."""
-    with open(path, encoding='utf-8') as f:
-        text = f.read()
-    new_bind = '0.0.0.0' if on else '127.0.0.1'
-    text, n = re.subn(r'("bind"\s*:\s*")[^"]*(")', r'\g<1>%s\g<2>' % new_bind, text, count=1)
-    if n != 1:
-        raise SystemExit('config.json: no "http": {"bind": ...} entry found')
-    json.loads(text)  # never write a broken file
-    with open(path, 'w', encoding='utf-8') as f:
-        f.write(text)
-    cfg = load_config(path)
+def set_lan(config_path, env_path, on):
+    """Turn LAN access on or off.
+
+    The switch is OIL_HTTP_BIND in server/.env, which an update (new ZIP) does not
+    overwrite. Turning it off also resets http.bind in config.json, in case an
+    older version set it there.
+    """
+    lines = []
+    if os.path.exists(env_path):
+        with open(env_path, encoding='utf-8-sig') as f:
+            lines = [l.rstrip('\r\n') for l in f if not l.strip().startswith('OIL_HTTP_BIND=')]
+    if on:
+        lines.append('OIL_HTTP_BIND=0.0.0.0')
+    with open(env_path, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(lines) + '\n')
+    if not on:
+        with open(config_path, encoding='utf-8') as f:
+            text = f.read()
+        fixed = re.sub(r'("bind"\s*:\s*")[^"]*(")', r'\g<1>127.0.0.1\g<2>', text, count=1)
+        if fixed != text:
+            json.loads(fixed)  # never write a broken file
+            with open(config_path, 'w', encoding='utf-8') as f:
+                f.write(fixed)
+    cfg = load_config(config_path)
     port = int(cfg['http']['port'])
     if on:
         print('LAN access ON. Restart start_oil_ai.bat, then open from another PC:')
@@ -1457,10 +1469,10 @@ def main():
     ap.add_argument('--setup-postgres', action='store_true',
                     help='create the PostgreSQL role, database and tables (asks for the admin password)')
     args = ap.parse_args()
-    if args.lan:
-        return set_lan(args.config, args.lan == 'on')
-
     env_path = os.path.join(HERE, '.env')
+    if args.lan:
+        return set_lan(args.config, env_path, args.lan == 'on')
+
     load_env_file(env_path)
     cfg = load_config(args.config)
     db = open_database(cfg)
@@ -1479,7 +1491,8 @@ def main():
     poller = threading.Thread(target=app.poll_forever, name='modbus-poller', daemon=True)
     poller.start()
 
-    bind, port = cfg['http']['bind'], int(cfg['http']['port'])
+    bind = os.environ.get('OIL_HTTP_BIND', '').strip() or cfg['http']['bind']
+    port = int(cfg['http']['port'])
     try:
         server = OilHTTPServer((bind, port), Handler)
     except OSError as e:
