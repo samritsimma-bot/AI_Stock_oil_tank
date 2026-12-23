@@ -44,6 +44,7 @@ Details and snippets: references/ui-patterns.md.
 - Gauge card: arc filled in status colour, thin red/yellow/green scale band outside, card top border + tint follow status. Under it: ใช้ไปวันนี้ (big), เมื่อวาน / เฉลี่ย/วัน (7 วัน) / เดือนนี้, and เติมเข้าวันนี้ only when a refill happened. No per-day mini bar rows (user rejected).
 - Usage = sum of level drops from hourly data + live value; rises > 0.5 % of capacity are refills, not usage. Label as estimate, not flow meter.
 - 3D twin: labels show name, liters, "% status"; auto-rotate after 15 s idle; no "3D / WEBGL" tech tags, no "ภาพจำลอง" captions, no source chips.
+- 3D look (v9.5): sky-gradient backdrop, fog that fades exactly into the backdrop colour, environment reflections on steel/liquid/glass, ACES tone mapping, darker contact shading at tank bases. Snippets: references/3d-realism.md. Next steps the user liked: opaque steel tank + sight glass showing level, walkway lines, spill bund.
 - Toolbar simple; extras behind "เพิ่มเติม". Settings / connection pages need a password (shield icon + "ใช้รหัส").
 - Forecast chart: solid = measured, **dashed = forecast always**. Before ML is trained draw a trend line (24 h regression, fall back to configured daily use) labelled "พยากรณ์ (แนวโน้ม)".
 - ML readiness donuts (pastel): % data collected per tank, "เหลืออีก X%", hours have/need, ETA; after training show Train 60 / Val 20 / Test 20 and accuracy %. Shown on ML page and forecast page.
