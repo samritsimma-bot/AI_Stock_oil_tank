@@ -1,0 +1,46 @@
+services:
+  oil-stock:
+    build: .
+    container_name: oil-stock-ai
+    init: true
+    depends_on:
+      oil-db:
+        condition: service_healthy
+    ports:
+      - "${OIL_PORT:-8095}:8095"
+    environment:
+      TZ: Asia/Bangkok
+      OIL_DB_HOST: oil-db
+      # Addresses people type in the browser (address:port, separated by commas)
+      OIL_ALLOWED_HOSTS: ${OIL_ALLOWED_HOSTS:-192.168.100.152:8095}
+    networks: [default, oil_db]
+    restart: unless-stopped
+    # ADAM-6017 192.168.100.40:502 must be reachable from the Docker host's LAN
+
+  oil-db:
+    image: postgres:18-alpine
+    container_name: oil-stock-db
+    environment:
+      TZ: Asia/Bangkok
+      POSTGRES_USER: oil_ai
+      POSTGRES_DB: oil_stock
+      # No password: only oil-stock can reach this database (internal network, no published port)
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - oil_db:/var/lib/postgresql
+    networks: [oil_db]
+    healthcheck:
+      # over TCP: during the first start the database answers only on its socket while it is being created
+      test: ["CMD", "pg_isready", "-q", "-h", "127.0.0.1", "-U", "oil_ai", "-d", "oil_stock"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+    stop_grace_period: 1m
+    restart: unless-stopped
+
+networks:
+  oil_db:
+    internal: true
+
+volumes:
+  oil_db:

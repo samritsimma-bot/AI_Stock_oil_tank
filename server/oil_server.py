@@ -275,7 +275,8 @@ class PostgresDatabase(Database):
             raise SystemExit('PostgreSQL needs the psycopg package. Run install.bat, or:\n'
                              '  python -m pip install "psycopg[binary]"')
         self.psycopg, self.dict_row = psycopg, dict_row
-        self.host = settings.get('host', '127.0.0.1')
+        # OIL_DB_HOST (Docker) wins over config.json
+        self.host = os.environ.get('OIL_DB_HOST', '').strip() or settings.get('host', '127.0.0.1')
         self.port = int(settings.get('port', 5432))
         self.dbname = settings.get('dbname', 'oil_stock')
         self.user = settings.get('user', 'oil_ai')
@@ -1503,6 +1504,8 @@ def main():
     server.app = app
     server.allowed_hosts = {'localhost:%d' % port, '127.0.0.1:%d' % port}
     server.allowed_hosts.update(h.lower() for h in cfg['http'].get('allowed_hosts', []))
+    # Docker cannot see the PC's own LAN address, so it is given here: "192.168.100.x:8095,name:8095"
+    server.allowed_hosts.update(h.strip().lower() for h in os.environ.get('OIL_ALLOWED_HOSTS', '').split(',') if h.strip())
     url = 'http://localhost:%d' % port
     log('OIL STOCK AI server on %s  (ADAM %s:%s, database %s)'
         % (url, cfg['modbus']['host'], cfg['modbus']['port'], db.describe()))

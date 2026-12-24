@@ -1,0 +1,9 @@
+.git
+.claude
+skills/
+tools/
+*.bat
+__pycache__/
+.env
+server/.env
+server/*.db*

@@ -84,6 +84,30 @@ allow this PC in `pg_hba.conf`.
 
 With no PostgreSQL, set `"database": { "type": "sqlite", "path": "oil_stock.db" }`.
 
+## Docker
+
+`docker compose up -d --build` starts the dashboard and its own PostgreSQL 18 (container
+`oil-stock-db`, volume `oil_db`). The database is reachable only from the dashboard container.
+Settings (copy `.env.example` to `.env` in the repository root):
+
+- `OIL_PORT`: port on this PC (default 8095)
+- `OIL_ALLOWED_HOSTS`: every address typed in the browser, with its port, separated by commas.
+  Any other address gets "Open the dashboard at http://localhost:8095".
+
+Dashboard login: `docker exec -it oil-stock-ai python server/oil_server.py --set-password admin`
+
+Move the data of an existing PostgreSQL (readings, events, settings, logins) into Docker.
+This replaces what is in the Docker database. Stop `start_oil_ai.bat` first, make
+`oil_stock.backup` (see Backup), then:
+
+```
+docker stop oil-stock-ai
+docker exec -i oil-stock-db pg_restore -U oil_ai -d oil_stock --clean --if-exists --no-owner --single-transaction < oil_stock.backup
+docker start oil-stock-ai
+```
+
+Never run `docker compose down -v`: it deletes the database.
+
 ## Command line
 
 ```
